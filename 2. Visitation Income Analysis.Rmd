@@ -1,0 +1,575 @@
+---
+title: "2 - Visitation Income Analysis"
+output: html_document
+date: "2026-02-23"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(ggplot2)
+library(httr)
+library(kableExtra)
+library(readxl)
+library(scales)
+library(sf)
+library(tidycensus)
+library(tidyverse)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load data}
+
+#household income
+load(file.path(data_dir, "zip_income_map.rda"))
+
+#visitation data from the visitor segmentation files
+load(file.path(data_dir, "generalvisitation_map.rda")) #df is called visitor_split
+load(file.path(data_dir, "youthvisitation_map.rda")) #df is called youthvisitation_split
+load(file.path(data_dir, "specialevents_map.rda")) #df is called specialevents_split
+load(file.path(data_dir, "weddingevents_map.rda")) #df is called weddingevents_split
+
+```
+
+```{r define client location}
+
+#Mercer Museum coordinates
+mercer_coords <- c(lon = -75.1307, lat = 40.4257)
+
+```
+
+CROSSWALK MANIPULATION
+
+```{r load crosswalk data}
+
+#county and zip code crosswalk
+#https://mcdc.missouri.edu/applications/geocorr2022.html
+countyzip_crosswalk <- read_csv(file.path(data_dir, "geocorr2022.csv"))
+
+```
+
+```{r clean crosswalk data}
+
+countyzip_crosswalk_clean <- countyzip_crosswalk %>%
+  mutate(afact = as.numeric(afact)) %>%
+  rename(zip = zcta,
+         county_fips = county,
+         county_name = CountyName)
+
+countyzip_crosswalk_dedup <- countyzip_crosswalk_clean %>%
+  group_by(zip) %>%
+  slice_max(order_by = afact, n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+```
+
+GET GEOMETRIES
+
+```{r get geometries}
+
+#zips
+us_zips_sf <- zctas(cb = TRUE, year = 2020, class = "sf")
+
+us_zips_sf <- us_zips_sf %>%
+  rename(zip = ZCTA5CE20) %>%   # rename the GEOID field for ZCTAs
+  mutate(zip = str_pad(zip, 5, pad = "0")) # ensure 5-digit ZIP
+
+
+#counties
+us_counties_sf <- counties(cb = TRUE, year = 2023, class = "sf")
+
+
+```
+
+ACS DATA
+
+```{r acs parameters}
+
+acs_years <- 2015:2024 #last decade
+#year <- 2024 #most recent data release
+
+```
+
+```{r acs pull function}
+
+acs_data = function(geography,
+                    year,
+                    state = NULL,
+                    county = NULL,
+                    geometry = FALSE,
+                    survey = "acs5"){
+  
+  #define variables of interest
+  relevant_vars <- c(
+    
+    "B01003_001E", #Median HH Income in Past 12 months: https://api.census.gov/data/2024/acs/acs5/groups/B19013.html
+    "B19013_001E" #Median HH Income in Past 12 months: https://api.census.gov/data/2024/acs/acs5/groups/B19013.html
+    
+    )
+  
+  acs_data <- get_acs(geography = geography,
+                      variables = relevant_vars,
+                      year = year, 
+                      state = state, 
+                      county = county,
+                      geometry = geometry,
+                      survey = survey,
+                      output = "wide"
+                      ) %>%
+    
+  transmute(GEOID, 
+            NAME,
+            
+            total_population = B01003_001E,
+            median_hh_income = B19013_001E,
+            
+            year = year
+            )
+  
+#  return(acs_data)
+}
+
+```
+
+```{r pull acs data}
+
+# by zip
+acs_zip_data <- acs_data(
+  geography = "zcta",
+  year = 2024,
+  geometry = FALSE
+)
+
+# by county
+acs_county_data <- acs_data(
+  geography = "county",
+  year = 2024,
+  geometry = FALSE
+)
+
+
+```
+
+VISITORS
+
+```{r clean and standardize dfs}
+
+#general admission
+visitor_general_clean <- visitor_split %>%
+  rename(
+    day_trip_visitors  = day_trip_tickets,
+    overnight_visitors = overnight_tickets
+  ) %>%
+  select(
+    zip,
+    year,
+    day_trip_visitors,
+    overnight_visitors
+  )
+
+#youth visitation
+visitor_youth_clean <- youthvisitation_split %>%
+  rename(
+    zip = zip_esi
+  ) %>%
+  select(
+    zip,
+    year,
+    day_trip_visitors,
+    overnight_visitors
+  )
+
+#special events visitation
+visitor_special_clean <- specialevents_split %>%
+  rename(
+    day_trip_visitors  = day_trip_attendees,
+    overnight_visitors = overnight_attendees
+  ) %>%
+  select(
+    zip,
+    year,
+    day_trip_visitors,
+    overnight_visitors
+  )
+
+#weddings and other events visitation
+visitor_wedding_clean <- weddingevents_split %>%
+  rename(
+    year = Year,
+    day_trip_visitors  = day_trip_attendees,
+    overnight_visitors = overnight_attendees
+  ) %>%
+  select(
+    zip,
+    year,
+    day_trip_visitors,
+    overnight_visitors
+  )
+
+
+```
+
+```{r clean zip codes}
+
+format_zip <- function(df) {
+  df %>%
+    mutate(
+      zip = as.character(zip),
+      zip = str_trim(zip),
+      zip = str_remove(zip, "-.*"), # remove ZIP+4 extension
+      zip = str_sub(zip, 1, 5), # keep first 5 characters
+      zip = str_pad(zip, 5, pad = "0") # ensure 5 digits
+    )
+}
+
+visitor_general_clean  <- format_zip(visitor_general_clean)
+visitor_youth_clean    <- format_zip(visitor_youth_clean)
+visitor_special_clean  <- format_zip(visitor_special_clean)
+visitor_wedding_clean  <- format_zip(visitor_wedding_clean)
+
+visitor_general_clean  <- visitor_general_clean %>% mutate(year = as.character(year))
+visitor_youth_clean    <- visitor_youth_clean %>% mutate(year = as.character(year))
+visitor_special_clean  <- visitor_special_clean %>% mutate(year = as.character(year))
+visitor_wedding_clean  <- visitor_wedding_clean %>% mutate(year = as.character(year))
+
+```
+
+```{r combine dfs}
+
+all_visitation <- bind_rows(
+  visitor_general_clean %>% mutate(segment = "General"),
+  visitor_youth_clean   %>% mutate(segment = "Youth"),
+  visitor_special_clean %>% mutate(segment = "Special Events"),
+  visitor_wedding_clean %>% mutate(segment = "Weddings")
+)
+
+```
+
+```{r aggregate visitation}
+
+#by zip
+visitation_by_zip <- all_visitation %>%
+  group_by(zip) %>%
+  summarise(
+    total_day_trip   = sum(day_trip_visitors, na.rm = TRUE),
+    total_overnight  = sum(overnight_visitors, na.rm = TRUE),
+    total_visitation = total_day_trip + total_overnight,
+    .groups = "drop"
+  )
+
+#by county
+visitation_by_county <- visitation_by_zip %>%
+  left_join(
+    countyzip_crosswalk_dedup %>%
+      select(zip, county_fips, county_name),
+    by = "zip"
+  ) %>%
+  group_by(county_fips, county_name) %>%
+  summarise(
+    total_day_trip   = sum(total_day_trip, na.rm = TRUE),
+    total_overnight  = sum(total_overnight, na.rm = TRUE),
+    total_visitation = sum(total_visitation, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+```
+
+```{r create zip and county map}
+
+zip_map_data <- us_zips_sf %>%
+  left_join(visitation_by_zip, by = "zip")
+
+county_map_data <- us_counties_sf %>%
+  left_join(visitation_by_county,
+            by = c("GEOID" = "county_fips"))
+
+
+```
+
+```{r attach county total population and median household income}
+
+acs_county_data_clean <- acs_county_data %>%
+  rename(
+    county_fips = GEOID,
+    county_name_acs = NAME
+  ) %>%
+  mutate(
+    county_fips = str_pad(county_fips, 5, pad = "0")
+  )
+
+# attach income directly to county_map_data
+county_map_data_acs <- county_map_data %>%
+  mutate(GEOID = str_pad(GEOID, 5, pad = "0")) %>%
+  left_join(
+    acs_county_data_clean %>%
+      select(county_fips, total_population, median_hh_income),
+    by = c("GEOID" = "county_fips")
+  )
+
+# create per capita variable
+county_map_data_acs <- county_map_data_acs %>%
+  mutate(
+    visitors_per_capita = total_visitation / total_population,
+    visitors_per_1000   = visitors_per_capita * 1000
+  )
+
+```
+
+```{r attach zip total population and median household income}
+
+acs_zip_data_clean <- acs_zip_data %>%
+  rename(zip_acs = GEOID,
+         zip_name_acs = NAME) %>%
+  mutate(zip_acs = str_pad(zip_acs, 5, pad = "0"))
+
+# Attach income directly to ZIP geometries
+zip_map_data_acs <- zip_map_data %>%
+  mutate(zip = str_pad(zip, 5, pad = "0")) %>%
+  left_join(
+    acs_zip_data_clean %>%
+      select(zip_acs, total_population, median_hh_income),
+    by = c("zip" = "zip_acs")
+  )
+
+# Create per capita variables
+zip_map_data_acs <- zip_map_data_acs %>%
+  mutate(
+    visitors_per_capita = total_visitation / total_population,
+    visitors_per_1000   = visitors_per_capita * 1000
+  )
+
+```
+
+
+```{r 300 mile filter}
+
+#county
+
+#filter counties within 300 miles
+county_within_300 <- county_map_data_acs %>%
+  st_centroid() %>%
+  mutate(
+    lon = st_coordinates(.)[,1],
+    lat = st_coordinates(.)[,2],
+    distance_miles = geosphere::distHaversine(
+      cbind(lon, lat),
+      c(mercer_coords["lon"], mercer_coords["lat"])
+    ) * 0.000621371
+  ) %>%
+  filter(distance_miles <= 300)
+
+#keep only the polygons for counties within 300 miles
+county_polygons_300 <- county_map_data_acs %>%
+  filter(GEOID %in% county_within_300$GEOID)
+
+#zip
+
+
+#filter zips within 300 miles
+zip_within_300 <- zip_map_data_acs %>%
+  st_centroid() %>%
+  mutate(
+    lon = st_coordinates(.)[,1],
+    lat = st_coordinates(.)[,2],
+    distance_miles = geosphere::distHaversine(
+      cbind(lon, lat),
+      c(mercer_coords["lon"], mercer_coords["lat"])
+    ) * 0.000621371
+  ) %>%
+  filter(distance_miles <= 300)
+
+# Keep only the polygons for zips within 300 miles
+zip_polygons_300 <- zip_map_data_acs %>%
+  filter(zip %in% zip_within_300$zip)
+
+```
+
+```{r household income heat map}
+
+#zip
+ggplot(data = zip_polygons_300) +
+  geom_sf(aes(fill = median_hh_income), color = "white", size = 0.1) +  # thinner borders for ZIPs
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey90",
+    labels = scales::dollar_format(),
+    name = "Median Household Income"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "ZIP-Level Median Household Income",
+    subtitle = "ZIPs within 300 Miles of Mercer Museum",
+    x = NULL, y = NULL
+  )
+
+
+#counties
+ggplot(data = county_polygons_300) +
+  geom_sf(aes(fill = median_hh_income), color = "white", size = 0.2) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    na.value = "grey90",
+    labels = scales::dollar_format(),
+    name = "Median Household Income"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "County-Level Median Household Income",
+    subtitle = "Counties within 300 Miles of Mercer Museum",
+    x = NULL, y = NULL
+  )
+
+```
+
+```{r visitors per 1000 pop heat map}
+
+#zip
+ggplot(data = zip_polygons_300) +
+  geom_sf(aes(fill = visitors_per_1000), color = "white", size = 0.1) +  # thinner borders for ZIPs
+  scale_fill_viridis_c(
+    option = "viridis",
+    na.value = "grey90",
+    name = "Visitors per 1,000 Residents"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "ZIP-Level Visitation Per Capita",
+    subtitle = "Visitors per 1,000 Residents | ZIPs within 300 Miles of Mercer Museum",
+    x = NULL, y = NULL
+  )
+
+#counties
+ggplot(data = county_polygons_300) +
+  geom_sf(aes(fill = visitors_per_1000), color = "white", size = 0.2) +
+  scale_fill_viridis_c(
+    option = "viridis",
+    na.value = "grey90",
+    name = "Visitors per 1,000 Residents"
+  ) +
+  theme_minimal() +
+  labs(
+    title = "County-Level Visitation Per Capita",
+    subtitle = "Visitors per 1,000 Residents | Counties within 300 Miles",
+    x = NULL, y = NULL
+  )
+
+```
+
+OLD MAPS BELOW
+Using proportional circles to represent visitation
+And using a heat map to represent income
+
+```{r county centroids for proportional circles map}
+
+#need centroids for proportional circles map
+
+# 1. Filter counties within 300 miles of Mercer Museum
+county_within_300 <- county_map_data_acs %>%
+  st_centroid() %>%
+  mutate(
+    lon = st_coordinates(.)[,1],
+    lat = st_coordinates(.)[,2],
+    distance_miles = geosphere::distHaversine(
+      cbind(lon, lat), c(mercer_coords["lon"], mercer_coords["lat"])
+    ) * 0.000621371
+  ) %>%
+  filter(distance_miles <= 300)
+
+# 2. Keep only the polygons for counties within 300 miles
+county_polygons_300 <- county_map_data_acs %>%
+  filter(GEOID %in% county_within_300$GEOID)
+
+# 3. Join visitation data to centroids
+county_centroids_visitation <- county_within_300 %>%
+  st_drop_geometry() %>%  # drop geometry for ggplot sizing
+  mutate(GEOID = as.character(GEOID)) %>%
+  left_join(
+    visitation_by_county %>%
+      mutate(county_fips = as.character(county_fips)) %>%
+      select(county_fips, total_visitation),
+    by = c("GEOID" = "county_fips")
+  ) %>%
+  # fix duplicate names if they exist
+  mutate(total_visitation = total_visitation.y) %>%
+  select(-total_visitation.x, -total_visitation.y) %>%
+  filter(!is.na(total_visitation))  # keep only counties with visitors
+
+
+```
+
+```{r check proportional symbols visitation map}
+
+ggplot() +
+  geom_sf(data = county_polygons_300, fill = "grey95", color = "white", size = 0.2) +
+  geom_point(
+    data = county_centroids_visitation,
+    aes(x = lon, y = lat, size = total_visitation),
+    color = "darkred", alpha = 0.6
+  ) +
+  scale_size_continuous(range = c(2, 10), name = "Total Visitors") +
+  theme_minimal() +
+  labs(
+    title = "County-Level Visitation (Proportional Circles)",
+    subtitle = "Counties within 300 miles of Mercer Museum",
+    x = NULL, y = NULL
+  )
+
+```
+
+```{r check household income heat map}
+
+# Ensure filtered polygons have income
+ggplot(data = county_polygons_300) +
+  geom_sf(aes(fill = median_hh_income), color = "white", size = 0.2) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90",
+                       name = "Median HH Income") +
+  theme_minimal() +
+  labs(
+    title = "County-Level Median Household Income",
+    subtitle = "Counties within 300 miles of Mercer Museum",
+    x = NULL, y = NULL
+  )
+
+```
+
+```{r combined map}
+
+ggplot() +
+  geom_sf(data = county_polygons_300, aes(fill = median_hh_income), color = "white", size = 0.2) +
+  geom_point(
+    data = county_centroids_visitation,
+    aes(x = lon, y = lat, size = total_visitation),
+    color = "darkred", alpha = 0.6
+  ) +
+  scale_fill_viridis_c(option = "plasma", na.value = "grey90", name = "Median HH Income") +
+  scale_size_continuous(range = c(2, 10), name = "Total Visitors") +
+  theme_minimal() +
+  labs(
+    title = "County-Level Income & Visitation",
+    subtitle = "Income shaded by county, circle size proportional to total visitors",
+    x = NULL, y = NULL
+  )
+
+```
+
