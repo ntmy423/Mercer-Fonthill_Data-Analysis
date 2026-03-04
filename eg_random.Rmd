@@ -1,0 +1,104 @@
+---
+title: "2 - Visitation Income Analysis"
+output: html_document
+date: "2026-02-23"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/egoldstein/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS - General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/egoldstein/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS - General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(ggplot2)
+library(httr)
+library(kableExtra)
+library(readxl)
+library(scales)
+library(sf)
+library(tidycensus)
+library(tidyverse)
+library(tigris)
+
+
+suppressPackageStartupMessages({
+  library(dplyr)
+  library(stringr)
+  library(tigris)
+  library(readr)
+})
+
+
+```
+
+```{r load data}
+
+states_sf <- states(cb = TRUE, resolution = "20m", year = 2022) %>%
+  st_as_sf() %>%
+  # Drop territories; keep 50 states + DC
+  filter(STUSPS %in% c(state.abb, "DC"))
+
+st_write(states_sf, "Outputs/Shapefiles/us_state_outlines.shp")
+
+
+## for education map
+
+d <- tibble::tribble(
+  ~State, ~County, ~Count,
+  "PA","Berks",1,
+  "PA","Bucks",21,
+  "PA","Chester",5,
+  "PA","Columbia",1,
+  "PA","Delaware",4,
+  "PA","Lancaster",1,
+  "PA","Lehigh",5,
+  "PA","Montgomery",17,
+  "PA","Philadelphia",3,
+  "PA","Snyder",1,
+  "NJ","Burlington",1,
+  "NJ","Essex",1,
+  "NJ","Hudson",1,
+  "NJ","Mercer",4,
+  "NJ","Ocean",1,
+  "NJ","Warren",2,
+  "DE","New Castle",1
+)
+
+# Get US counties (cartographic boundaries) and join
+cty <- counties(cb = TRUE, year = 2023, class = "sf") %>%
+  mutate(
+    State = STATEFP,
+    County = NAME
+  )
+
+# Map state abbreviations -> FIPS (only the states you use)
+st_fips <- c(PA = "42", NJ = "34", DE = "10")
+
+out <- d %>%
+  mutate(State = st_fips[State]) %>%
+  inner_join(cty, by = c("State", "County")) %>%
+  select(State, County, Count, geometry) %>%
+  st_as_sf()
+
+# Write shapefile
+st_write(out, "Outputs/Shapefiles/counties_with_counts.shp", delete_layer = TRUE)
+
+
+
+
+
+```
