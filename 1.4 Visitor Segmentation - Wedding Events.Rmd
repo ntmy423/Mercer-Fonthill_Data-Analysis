@@ -1,0 +1,197 @@
+---
+title: "1.4 Visitor Segmentation - Wedding Events"
+output: html_document
+date: "2026-02-03"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(readxl)
+library(sf)
+library(stringr)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load data}
+
+load(file.path(data_dir, "doylestown_zips.rda"))
+load(file.path(data_dir, "bucks_zips.rda"))
+load(file.path(data_dir, "zip_distance_band_trip_weights.rda"))
+
+weddingevents_zips <- read_xlsx(file.path(data_dir, "2025 Wedding Events Locations.xlsx"),
+                                )
+
+```
+
+```{r clean wedding events data}
+
+weddingevents_clean <- weddingevents_zips %>%
+  rename(
+    site        = Site,
+    attendees   = Attendees,
+    zip         = `Zip Codes`,
+    n_events    = `Number of Events`,
+    event_type  = `Type of Event`
+  ) %>%
+  mutate(
+    # Standardize ZIP and numeric columns
+    zip       = str_pad(as.character(zip), width = 5, side = "left", pad = "0"),
+    attendees = as.numeric(attendees),
+    n_events  = as.numeric(n_events),
+
+    # Dummy variables for event type
+    weddings_dv   = ifelse(str_detect(str_to_upper(event_type), "CEREMONY|RECEPTION"), 1, 0),
+    otherevents_dv = ifelse(weddings_dv == 0, 1, 0),
+
+    # Event category for summary
+    event_category = ifelse(weddings_dv == 1, "Wedding Events", "Other Events")
+  )
+
+```
+
+```{r zip vectors}
+
+zips_doylestown <- df_doylestown$zip
+zips_bucks      <- df_bucks$zip
+
+```
+
+```{r join distance-band trip weights}
+
+weddingevents_with_weights <- weddingevents_clean %>%
+  left_join(
+    zip_trip_weights %>%
+      select(zip, day_trip_share, overnight_share),
+    by = "zip"
+  ) %>%
+  mutate(
+    # fallback for unmatched ZIPs
+    day_trip_share  = ifelse(is.na(day_trip_share), 0, day_trip_share),
+    overnight_share = ifelse(is.na(overnight_share), 1, overnight_share)
+  )
+
+```
+
+```{r geography buckets}
+
+weddingevents_bucketed <- weddingevents_with_weights %>%
+  mutate(
+    bucket = case_when(
+      zip %in% zips_doylestown ~ "Doylestown",
+
+      zip %in% zips_bucks ~
+        "Bucks County (Non-Doylestown)",
+
+      TRUE ~ "Non-Local"
+    )
+  )
+
+weddingevents_bucketed_for_counts <- weddingevents_clean %>%
+  mutate(
+    bucket = case_when(
+      zip %in% zips_doylestown ~ "Doylestown",
+      zip %in% zips_bucks ~ "Bucks County (Non-Doylestown)",
+      TRUE ~ "Non-Local"
+    )
+  )
+
+```
+
+```{r apply day trip vs. overnight split}
+
+weddingevents_split <- weddingevents_bucketed %>%
+  mutate(
+    day_trip_attendees  = attendees * day_trip_share,
+    overnight_attendees = attendees * overnight_share
+  )
+
+#export for income analysis
+save(
+  weddingevents_split,
+  file = file.path(data_dir, "weddingevents_map.rda")
+)
+
+```
+
+```{r aggregation for summary}
+
+weddingevents_summary <- weddingevents_split %>%
+  mutate(
+    event_category = ifelse(weddings_dv == 1, "Wedding Events", "Other Events"),
+    local_doylestown = ifelse(bucket == "Doylestown", attendees, 0),
+    local_bucks      = ifelse(bucket == "Bucks County (Non-Doylestown)", attendees, 0),
+    day_trip         = ifelse(bucket == "Non-Local", attendees * day_trip_share, 0),
+    overnight        = ifelse(bucket == "Non-Local", attendees * overnight_share, 0)
+  ) %>%
+  select(event_category, local_doylestown, local_bucks, day_trip, overnight) %>%
+  tidyr::pivot_longer(
+    cols = -event_category,
+    names_to = "visitor_type",
+    values_to = "attendees"
+  ) %>%
+  group_by(event_category, visitor_type) %>%
+  summarise(
+    attendees = sum(attendees, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  # Optional: add total row
+  bind_rows(
+    tibble(
+      event_category = "Total",
+      visitor_type   = "",
+      attendees      = sum(.$attendees)
+    )
+  ) %>%
+  arrange(factor(event_category, levels = c("Other Events", "Wedding Events", "Total")))
+
+# by events
+weddingevents_n_events_summary <- weddingevents_bucketed_for_counts %>%
+  mutate(
+    event_category = ifelse(weddings_dv == 1, "Wedding Events", "Other Events")
+  ) %>%
+  group_by(event_category, bucket) %>%
+  summarise(
+    n_events = sum(n_events, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rename(visitor_type = bucket)
+
+```
+
+```{r export}
+
+write.csv(
+  weddingevents_summary,
+  file = file.path(data_dir, "weddingevents_attendees_summary.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  weddingevents_n_events_summary,
+  file = file.path(data_dir, "weddingevents_events_summary.csv"),
+  row.names = FALSE
+)
+
+```
+

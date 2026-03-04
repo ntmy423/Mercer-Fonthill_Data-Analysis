@@ -1,0 +1,223 @@
+---
+title: "1.2 Visitor Segmentation - Youth Groups"
+output: html_document
+date: "2026-02-03"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(readxl)
+library(sf)
+library(stringr)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load data}
+
+load(file.path(data_dir, "zip_distance_band_trip_weights.rda"))
+
+load(file.path(data_dir, "doylestown_zips.rda"))
+load(file.path(data_dir, "bucks_zips.rda"))
+
+# check sheet names (optional)
+excel_sheets(file.path(data_dir, "Youth Group Visitation Locations.xlsx"))
+
+years <- c("2021","2022","2023","2024","2025")
+
+youthvisitation_locations <- lapply(years, function(y) {
+  read_xlsx(
+    file.path(data_dir, "Youth Group Visitation Locations.xlsx"),
+    sheet = y,
+    col_types = "text"   # <-- forcing all columns to same type
+  ) %>%
+    mutate(year = y)
+}) %>%
+  bind_rows()
+
+```
+
+```{r clean data}
+
+youthvisitation_clean <- youthvisitation_locations %>%
+  rename(
+    school_name   = `School/Group  Name`,
+    county        = County,
+    state         = State,
+    students      = `# of Students`,
+    adults        = `# of Adults`,
+    city_esi      = `City (ESI Addition)`,
+    zip_esi       = `Zip Code (ESI Addition)`
+  ) %>%
+  mutate(
+    students = as.numeric(students),
+    adults   = as.numeric(adults),
+
+    visitors = coalesce(students, 0) + coalesce(adults, 0),
+
+    county = str_trim(str_to_upper(county)),
+    state  = str_trim(str_to_upper(state)),
+    state  = case_when(
+      state %in% c("PA", "PENNSYLVANIA") ~ "PENNSYLVANIA",
+      TRUE                               ~ state
+    ),
+
+    school_name = str_trim(school_name),
+
+    city_esi = str_trim(str_to_upper(city_esi)),
+    zip_esi  = str_pad(as.character(zip_esi), width = 5, side = "left", pad = "0")
+  ) %>%
+
+  # remove exact duplicates by school + counts
+  distinct(
+    school_name,
+    students,
+    adults,
+    .keep_all = TRUE
+  )
+
+```
+
+```{r lookup vectors}
+
+zips_doylestown <- df_doylestown$zip
+zips_bucks      <- df_bucks$zip
+
+```
+
+```{r join distance-band trip weights}
+
+youthvisitation_with_weights <- youthvisitation_clean %>%
+  left_join(
+    zip_trip_weights %>%
+      select(zip, day_trip_share, overnight_share),
+    by = c("zip_esi" = "zip")
+  ) %>%
+  mutate(
+    # Out of country → 100% overnight
+    overnight_share = case_when(
+      city_esi == "OUT OF COUNTRY" ~ 1,
+      TRUE                         ~ overnight_share
+    ),
+    day_trip_share = case_when(
+      city_esi == "OUT OF COUNTRY" ~ 0,
+      TRUE                         ~ day_trip_share
+    ),
+
+    # Unknown ZIPs → conservative overnight assumption
+    day_trip_share  = ifelse(is.na(day_trip_share), 0, day_trip_share),
+    overnight_share = ifelse(is.na(overnight_share), 1, overnight_share)
+  )
+
+```
+
+```{r geography buckets}
+
+youthvisitation_bucketed <- youthvisitation_with_weights %>%
+  mutate(
+    bucket = case_when(
+      city_esi == "DOYLESTOWN" & zip_esi %in% zips_doylestown ~
+        "Doylestown",
+
+      zip_esi %in% zips_bucks ~
+        "Bucks County (Non-Doylestown)",
+
+      TRUE ~ "Non-Local"
+    )
+  )
+
+```
+
+```{r apply day trip vs. overnight split}
+
+youthvisitation_split <- youthvisitation_bucketed %>%
+  mutate(
+    day_trip_visitors  = visitors * day_trip_share,
+    overnight_visitors = visitors * overnight_share
+  )
+
+#export for the income analysis
+save(
+  youthvisitation_split,
+  file = file.path(data_dir, "youthvisitation_map.rda")
+)
+
+```
+
+```{r aggregation for summary}
+
+youthvisits_summary <- youthvisitation_split %>%
+  group_by(year) %>%
+  summarise(
+    `Local – Doylestown` = sum(
+      ifelse(bucket == "Doylestown", visitors, 0),
+      na.rm = TRUE
+    ),
+    `Local – Bucks County` = sum(
+      ifelse(bucket == "Bucks County (Non-Doylestown)", visitors, 0),
+      na.rm = TRUE
+    ),
+    `Day Trip` = sum(
+      ifelse(bucket == "Non-Local", day_trip_visitors, 0),
+      na.rm = TRUE
+    ),
+    `Overnight` = sum(
+      ifelse(bucket == "Non-Local", overnight_visitors, 0),
+      na.rm = TRUE
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -year,
+    names_to = "visitor_type",
+    values_to = "visitors"
+  ) %>%
+  group_by(year) %>%
+  mutate(
+    pct_of_total = visitors / sum(visitors)
+  ) %>%
+  ungroup()
+
+```
+
+```{r export}
+
+write.csv(
+  youthvisits_summary,
+  file = file.path(data_dir, "youthvisits_summary.csv"),
+  row.names = FALSE
+)
+
+```
+
+```{r optional: top sending schools}
+
+top_schools <- youthvisitation_bucketed %>%
+  group_by(year, school_name, bucket) %>%
+  summarise(
+    total_visitors = sum(visitors, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(year, desc(total_visitors))
+
+```
+

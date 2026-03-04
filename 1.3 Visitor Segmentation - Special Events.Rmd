@@ -1,0 +1,303 @@
+---
+title: "1.3 Visitor Segmentation - Special (Fundraising) Events"
+output: html_document
+date: "2026-02-03"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(readxl)
+library(sf)
+library(stringr)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load data}
+
+load(file.path(data_dir, "doylestown_zips.rda"))
+load(file.path(data_dir, "bucks_zips.rda"))
+load(file.path(data_dir, "zip_distance_band_trip_weights.rda"))
+
+years <- c("2021","2022","2023","2024","2025")
+
+specialevents_zips <- lapply(years, function(y) {
+  read_xlsx(
+    file.path(data_dir, "Special Events Visitation Locations.xlsx"),
+    sheet = y,
+    col_types = "text"   # prevent type mismatch
+  ) %>%
+    mutate(year = y)
+}) %>%
+  bind_rows()
+
+```
+
+```{r clean special events data}
+
+specialevents_clean <- specialevents_zips %>%
+  rename(
+    event     = Event,
+    site      = Site,
+    city      = `Address (Primary)\\City`,
+    state     = `Address (Primary)\\State abbreviation`,
+    zip       = `Address (Primary)\\ZIP`
+  ) %>%
+  mutate(
+    zip   = str_pad(as.character(zip), width = 5, side = "left", pad = "0"),
+    city  = str_trim(str_to_upper(city)),
+    state = str_trim(str_to_upper(state)),
+    
+    # standardize PA
+    state = case_when(
+      state == "PA" ~ "PENNSYLVANIA",
+      TRUE          ~ state
+    )
+  )
+
+```
+
+```{r lookup vectors}
+
+zips_doylestown <- df_doylestown$zip
+zips_bucks      <- df_bucks$zip
+
+```
+
+```{r join distance-band trip weights}
+
+specialevents_with_weights <- specialevents_clean %>%
+  left_join(
+    zip_trip_weights %>%
+      select(zip, day_trip_share, overnight_share),
+    by = "zip"
+  ) %>%
+  mutate(
+    # fallback for unmatched ZIPs
+    day_trip_share  = ifelse(is.na(day_trip_share), 0, day_trip_share),
+    overnight_share = ifelse(is.na(overnight_share), 1, overnight_share)
+  )
+
+```
+
+```{r geography buckets}
+
+specialevents_bucketed <- specialevents_with_weights %>%
+  mutate(
+    bucket = case_when(
+      city == "DOYLESTOWN" & state == "PENNSYLVANIA" ~ "Doylestown",
+      
+      state == "PENNSYLVANIA" & zip %in% zips_bucks ~ 
+        "Bucks County (Non-Doylestown)",
+      
+      TRUE ~ "Non-Local"
+    )
+  )
+
+```
+
+```{r apply day trip vs. overnight split}
+
+specialevents_split <- specialevents_bucketed %>%
+  mutate(
+    attendees = 1,
+    day_trip_attendees  = attendees * day_trip_share,
+    overnight_attendees = attendees * overnight_share
+  )
+
+#export for income analysis
+save(
+  specialevents_split,
+  file = file.path(data_dir, "specialevents_map.rda")
+)
+
+```
+
+```{r aggregation for summary}
+
+specialevents_summary <- specialevents_split %>%
+  group_by(year) %>%
+  summarise(
+    `Local – Doylestown` = sum(
+      ifelse(bucket == "Doylestown", 1, 0),
+      na.rm = TRUE
+    ),
+    `Local – Bucks County` = sum(
+      ifelse(bucket == "Bucks County (Non-Doylestown)", 1, 0),
+      na.rm = TRUE
+    ),
+    `Day Trip` = sum(
+      ifelse(bucket == "Non-Local", day_trip_share, 0),
+      na.rm = TRUE
+    ),
+    `Overnight` = sum(
+      ifelse(bucket == "Non-Local", overnight_share, 0),
+      na.rm = TRUE
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -year,
+    names_to = "visitor_type",
+    values_to = "attendees"
+  ) %>%
+  group_by(year) %>%
+  mutate(
+    pct_of_total = attendees / sum(attendees)
+  ) %>%
+  ungroup()
+
+```
+
+```{r qa/qc}
+
+# Bucket counts
+table(specialevents_bucketed$bucket)
+
+# Check locals are never overnight
+specialevents_split %>%
+  filter(bucket != "Non-Local", overnight_attendees != 0)
+
+```
+
+```{r}
+
+beerfest_bucketed <- specialevents_with_weights %>%
+  filter(event == "Beer Fest") %>%
+  mutate(
+    bucket = case_when(
+      city == "DOYLESTOWN" & state == "PENNSYLVANIA" ~ "Doylestown",
+      
+      state == "PENNSYLVANIA" & zip %in% zips_bucks ~ 
+        "Bucks County (Non-Doylestown)",
+      
+      TRUE ~ "Non-Local"
+    )
+  )
+
+beerfest_split <- beerfest_bucketed %>%
+  mutate(
+    attendees = 1,
+    day_trip_attendees  = attendees * day_trip_share,
+    overnight_attendees = attendees * overnight_share
+  )
+
+beerfest_summary <- beerfest_split %>%
+  group_by(year) %>%
+  summarise(
+    `Local – Doylestown` = sum(
+      ifelse(bucket == "Doylestown", 1, 0),
+      na.rm = TRUE
+    ),
+    `Local – Bucks County` = sum(
+      ifelse(bucket == "Bucks County (Non-Doylestown)", 1, 0),
+      na.rm = TRUE
+    ),
+    `Day Trip` = sum(
+      ifelse(bucket == "Non-Local", day_trip_share, 0),
+      na.rm = TRUE
+    ),
+    `Overnight` = sum(
+      ifelse(bucket == "Non-Local", overnight_share, 0),
+      na.rm = TRUE
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -year,
+    names_to = "visitor_type",
+    values_to = "attendees"
+  ) %>%
+  group_by(year) %>%
+  mutate(
+    pct_of_total = attendees / sum(attendees)
+  ) %>%
+  ungroup()
+
+
+```
+
+```{r}
+
+cocktails_bucketed <- specialevents_with_weights %>%
+  filter(event == "Cocktails at the Castle") %>%
+  mutate(
+    bucket = case_when(
+      city == "DOYLESTOWN" & state == "PENNSYLVANIA" ~ "Doylestown",
+      
+      state == "PENNSYLVANIA" & zip %in% zips_bucks ~ 
+        "Bucks County (Non-Doylestown)",
+      
+      TRUE ~ "Non-Local"
+    )
+  )
+
+cocktails_split <- cocktails_bucketed %>%
+  mutate(
+    attendees = 1,
+    day_trip_attendees  = attendees * day_trip_share,
+    overnight_attendees = attendees * overnight_share
+  )
+
+cocktails_summary <- cocktails_split %>%
+  group_by(year) %>%
+  summarise(
+    `Local – Doylestown` = sum(
+      ifelse(bucket == "Doylestown", 1, 0),
+      na.rm = TRUE
+    ),
+    `Local – Bucks County` = sum(
+      ifelse(bucket == "Bucks County (Non-Doylestown)", 1, 0),
+      na.rm = TRUE
+    ),
+    `Day Trip` = sum(
+      ifelse(bucket == "Non-Local", day_trip_share, 0),
+      na.rm = TRUE
+    ),
+    `Overnight` = sum(
+      ifelse(bucket == "Non-Local", overnight_share, 0),
+      na.rm = TRUE
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -year,
+    names_to = "visitor_type",
+    values_to = "attendees"
+  ) %>%
+  group_by(year) %>%
+  mutate(
+    pct_of_total = attendees / sum(attendees)
+  ) %>%
+  ungroup()
+
+```
+
+
+```{r export}
+
+write.csv(
+  specialevents_summary,
+  file = file.path(data_dir, "specialevents_summary.csv"),
+  row.names = FALSE
+)
+
+```
+

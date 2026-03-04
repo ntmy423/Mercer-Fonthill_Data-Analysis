@@ -1,0 +1,186 @@
+---
+title: "Visitor Segmentation: General Admissions"
+output: html_document
+date: "2026-02-02"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(readxl)
+library(sf)
+library(stringr)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load data}
+
+load(file.path(data_dir, "doylestown_zips.rda"))
+load(file.path(data_dir, "bucks_zips.rda"))
+load(file.path(data_dir, "zip_distance_band_trip_weights.rda"))
+
+years <- c("2021", "2022", "2023", "2024", "2025")
+
+visitor_zips_all <- lapply(years, function(y) {
+  read_xlsx(
+    file.path(data_dir, "GenAdmissions Zips.xlsx"),
+    sheet = y
+  ) %>%
+    mutate(year = y)
+}) %>%
+  bind_rows()
+
+```
+
+```{r clean general admissions data}
+
+visitor_zips_clean <- visitor_zips_all %>%
+  rename(
+    zip     = `Zip Code`,
+    tickets = `# of Tickets`,
+    city    = City,
+    state   = State
+  ) %>%
+  mutate(
+    zip   = str_pad(as.character(zip), width = 5, side = "left", pad = "0"),
+    city  = str_trim(str_to_upper(city)),
+    state = str_trim(str_to_upper(state)),
+    state = case_when(
+      state %in% c("PA", "PENNSYLVANIA") ~ "PENNSYLVANIA",
+      TRUE                               ~ state
+    )
+  )
+
+```
+
+```{r lookup vectors}
+
+zips_doylestown <- df_doylestown$zip
+zips_bucks      <- df_bucks$zip
+
+```
+
+```{r join distance-band trip weights}
+
+visitor_with_weights <- visitor_zips_clean %>%
+  left_join(
+    zip_trip_weights %>%
+      select(zip, day_trip_share, overnight_share),
+    by = "zip"
+  ) %>%
+  mutate(
+    # safety net for unmatched ZIPs
+    day_trip_share   = ifelse(is.na(day_trip_share), 0, day_trip_share),
+    overnight_share  = ifelse(is.na(overnight_share), 1, overnight_share)
+  )
+
+```
+
+```{r geography buckets}
+
+#assign each vector a bucket
+visitor_buckets <- visitor_with_weights %>%
+  mutate(
+    bucket = case_when(
+      city == "DOYLESTOWN" & state == "PENNSYLVANIA" ~ "Doylestown",
+      
+      state == "PENNSYLVANIA" & zip %in% zips_bucks ~ 
+        "Bucks County (Non-Doylestown)",
+      
+      state == "PENNSYLVANIA"                       ~ "PA – Non-Local",
+      
+      TRUE                                         ~ "Out of State"
+    )
+  )
+
+```
+
+```{r apply day trip vs. overnight split}
+
+visitor_split <- visitor_buckets %>%
+  mutate(
+    day_trip_tickets  = tickets * day_trip_share,
+    overnight_tickets = tickets * overnight_share
+  )
+
+#export for the income analysis
+save(
+  visitor_split,
+  file = file.path(data_dir, "generalvisitation_map.rda")
+)
+
+```
+
+```{r aggregation for summary}
+
+genadmissions_ticket_summary <- visitor_split %>%
+  mutate(
+    visitor_type = case_when(
+      bucket == "Doylestown" ~ "Local – Doylestown",
+      bucket == "Bucks County (Non-Doylestown)" ~ "Local – Bucks County",
+      TRUE ~ "Non-Local"
+    )
+  ) %>%
+  group_by(year) %>%   # <-- THIS IS THE KEY ADDITION
+  summarise(
+    `Local – Doylestown` = sum(
+      ifelse(visitor_type == "Local – Doylestown", tickets, 0),
+      na.rm = TRUE
+    ),
+    `Local – Bucks County` = sum(
+      ifelse(visitor_type == "Local – Bucks County", tickets, 0),
+      na.rm = TRUE
+    ),
+    `Day Trip` = sum(
+      ifelse(visitor_type == "Non-Local", day_trip_tickets, 0),
+      na.rm = TRUE
+    ),
+    `Overnight` = sum(
+      ifelse(visitor_type == "Non-Local", overnight_tickets, 0),
+      na.rm = TRUE
+    )
+  ) %>%
+  tidyr::pivot_longer(
+    cols = -year,   # keep year as identifier
+    names_to = "visitor_type",
+    values_to = "tickets"
+  ) %>%
+  group_by(year) %>%  # needed for correct yearly %
+  mutate(
+    pct_of_total = tickets / sum(tickets)
+  ) %>%
+  ungroup()
+
+
+```
+
+```{r export}
+
+write.csv(
+  genadmissions_ticket_summary,
+  file = file.path(data_dir, "genadmissions_ticket_summary.csv"),
+  row.names = FALSE
+)
+
+```
+

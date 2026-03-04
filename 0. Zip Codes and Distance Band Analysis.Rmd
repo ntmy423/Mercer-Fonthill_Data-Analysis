@@ -1,0 +1,333 @@
+---
+title: "Zip Codes and Distance Band Analysis"
+output: html_document
+date: "2026-02-02"
+---
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+rm(list=ls())
+
+```
+
+```{r directories}
+
+data_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts/Data"
+
+working_dir = "C:/Users/jyan/OneDrive - Econsult Solutions Inc/Mercer Fonthill EIS/General/Analysis/Scripts"
+setwd(working_dir) #set working directory
+
+```
+
+```{r libraries}
+
+library(dplyr)
+library(geosphere)
+library(httr)
+library(kableExtra)
+library(readxl)
+library(scales)
+library(sf)
+library(tidycensus)
+library(tidyverse)
+library(tigris)
+
+options(tigris_use_cache = TRUE)
+
+```
+
+```{r load zip code (zcta) geography}
+
+#ZIP code tabulation areas
+zctas <- zctas(cb = TRUE, year = 2020) %>% #2020 is the latest year as of 2/2/2026
+  st_transform(4326)   # WGS84 for distance calcs
+
+zctas <- st_make_valid(zctas)
+
+#counties
+counties_pa <- counties(state = "PA", cb = TRUE, year = 2022) %>%
+  st_transform(4326)
+
+counties_pa <- st_make_valid(counties_pa)
+
+#places (municipalities)
+places_pa <- places(state = "PA", cb = TRUE, year = 2022) %>%
+  st_transform(4326)
+
+places_pa <- st_make_valid(places_pa)
+
+```
+
+ACS DATA
+
+```{r acs parameters}
+
+acs_years <- 2014:2024 #last decade
+#year <- 2024 #most recent data release
+
+```
+
+```{r acs pull function}
+
+acs_data = function(geography,
+                    year,
+                    state = NULL,
+                    county = NULL,
+                    geometry = FALSE,
+                    survey = "acs5"){
+  
+  #define variables of interest
+  relevant_vars <- c(
+    
+    "B19013_001E" #Median HH Income in Past 12 months: https://api.census.gov/data/2023/acs/acs5/groups/B19013.html
+    
+    )
+  
+  acs_data <- get_acs(geography = geography,
+                      variables = relevant_vars,
+                      year = year, 
+                      state = state, 
+                      county = county,
+                      geometry = geometry,
+                      survey = survey,
+                      output = "wide"
+                      ) %>%
+    
+  transmute(GEOID, 
+            NAME,
+            
+            median_hh_income = B19013_001E,
+            
+            year = year
+            )
+  
+#  return(acs_data)
+}
+
+```
+
+```{r pull acs data}
+
+#by zip codes
+medianincome_zcta_acs <- acs_data(
+  geography = "zcta",
+  year = 2023,
+  geometry = FALSE
+) %>%
+  rename(zip = GEOID)
+
+#by county
+medianincome_county_acs <- acs_data(
+  geography = "county",
+  year = 2023,
+  state = "PA",
+  geometry = FALSE
+) %>%
+  rename(
+    county_fips = GEOID,
+    county_name = NAME
+  )
+
+```
+
+DEFINE PROJECT REGIONS
+
+```{r Doyleston, PA zip codes}
+
+doylestown_zips <- c("18901", "18902")
+
+df_doylestown <- zctas %>%
+  filter(ZCTA5CE20 %in% doylestown_zips) %>%
+  st_drop_geometry() %>%
+  rename(zip = ZCTA5CE20)
+
+```
+
+```{r Bucks County zip codes}
+
+bucks_county <- counties(
+  state = "PA",
+  cb = TRUE,
+  year = 2022
+) %>%
+  filter(NAME == "Bucks") %>%
+  st_transform(4326)
+
+bucks_zips <- st_intersects(zctas, bucks_county, sparse = FALSE)
+
+df_bucks <- zctas[bucks_zips, ] %>%
+  filter(!ZCTA5CE20 %in% doylestown_zips) %>% #bucks county zips WITHOUT doylestown
+  st_drop_geometry() %>%
+  rename(zip = ZCTA5CE20)
+
+```
+
+```{r Mercer Museum coordinates}
+
+mercer_lon <- -75.1296
+mercer_lat <- 40.3104
+
+```
+
+```{r compute distances}
+
+zcta_centroids <- st_centroid(zctas)
+
+coords <- st_coordinates(zcta_centroids)
+
+zcta_centroids <- zcta_centroids %>%
+  mutate(
+    distance_miles = distHaversine(
+      matrix(c(coords[,1], coords[,2]), ncol = 2),
+      c(mercer_lon, mercer_lat)
+    ) * 0.000621371
+  )
+
+```
+
+```{r distance bands and shares}
+
+#pulled percentages from The Franklin Institute: O:\CLIENT\1 Consulting\Franklin Institute - The\EIS Update 2022\Analysis
+
+distance_bands <- tibble(
+  band = c("<=40", "41-60", "61-110", "111-160", "161-200", ">200"),
+  min_miles = c(0, 41, 61, 111, 161, 201),
+  max_miles = c(40, 60, 110, 160, 200, Inf),
+  day_trip_share = c(1.00, 0.80, 0.35, 0.25, 0.10, 0.00),
+  overnight_share = c(0.00, 0.20, 0.65, 0.75, 0.90, 1.00)
+)
+
+```
+
+```{r assign distance band}
+
+zcta_classified <- zcta_centroids %>%
+  st_drop_geometry() %>%
+  rename(zip = ZCTA5CE20) %>%
+  mutate(
+    band = case_when(
+      distance_miles <= 40 ~ "<=40",
+      distance_miles <= 60 ~ "41-60",
+      distance_miles <= 110 ~ "61-110",
+      distance_miles <= 160 ~ "111-160",
+      distance_miles <= 200 ~ "161-200",
+      distance_miles > 200 ~ ">200"
+    )
+  ) %>%
+  left_join(distance_bands, by = "band")
+
+```
+
+```{r local geography flag}
+
+# still want to define Doylestown and Bucks County (w/o Doylestown) for local spend
+
+zcta_classified <- zcta_classified %>%
+  mutate(
+    local_group = case_when(
+      zip %in% doylestown_zips ~ "Doylestown",
+      zip %in% df_bucks$zip ~ "Bucks County (excl. Doylestown)",
+      TRUE ~ "Non-Local"
+    )
+  )
+
+```
+
+APPLYING INCOME
+
+```{r}
+
+zcta_medianincome <- zcta_classified %>%
+  left_join(medianincome_zcta_acs,
+            by = "zip")
+
+```
+
+```{r create zip-level visitor splits}
+
+#this file is the weighted transformation that will be applied later
+
+zip_trip_weights <- zcta_medianincome %>%
+  select(
+    zip,
+    distance_miles,
+    band,
+    local_group,
+    day_trip_share,
+    overnight_share,
+    median_hh_income
+  )
+
+```
+
+```{r export}
+
+#write.csv(df_doylestown, "doylestown_zips.csv", row.names = FALSE)
+
+#write.csv(df_bucks, "bucks_zips.csv", row.names = FALSE)
+
+save(
+  df_doylestown,
+  file = file.path(data_dir, "doylestown_zips.rda")
+)
+
+save(
+  df_bucks,
+  file = file.path(data_dir, "bucks_zips.rda")
+)
+
+save(
+  zip_trip_weights,
+  file = file.path(data_dir, "zip_distance_band_trip_weights.rda")
+)
+
+```
+
+INCOME HEAT MAP
+
+```{r}
+
+zcta_income_map <- zctas %>%
+  rename(zip = ZCTA5CE20) %>%
+  left_join(
+    zcta_medianincome %>%
+      select(zip, median_hh_income, distance_miles),
+    by = "zip"
+  )
+
+```
+
+```{r}
+
+save(
+  zcta_income_map,
+  file = file.path(data_dir, "zip_income_map.rda")
+)
+
+```
+
+```{r}
+
+zcta_income_map_local <- zcta_income_map %>%
+  filter(!is.na(distance_miles),
+         distance_miles <= 300)
+
+```
+
+```{r}
+
+ggplot(zcta_income_map_local) +
+  geom_sf(aes(fill = median_hh_income), color = NA) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    labels = dollar_format()
+  ) +
+  labs(
+    title = "Median Household Income by ZIP Code (Within 300 Miles)",
+    fill = "Median HH Income"
+  ) +
+  theme_minimal()
+
+```
+
